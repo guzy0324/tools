@@ -30,6 +30,40 @@ import webbrowser
 
 
 TRAY_ICON = Path(__file__).resolve().parent / 'assets' / 'clash-dashboard.png'
+DEFAULT_TEST_URLS = ('https://chatgpt.com/', 'https://scholar.google.com/')
+
+
+def test_urls(values):
+    urls = tuple(dict.fromkeys(value.strip() for value in values if value.strip()))
+    if not urls:
+        raise ValueError('请至少填写一个测试 URL。')
+    for value in urls:
+        try:
+            url = urlsplit(value)
+            if (len(value) <= 2048 and not re.search(r'[\s\x00-\x1f\x7f]', value)
+                    and url.scheme in ('http', 'https') and url.hostname):
+                _ = url.port
+                continue
+        except ValueError:
+            pass
+        raise ValueError('测试 URL 必须是完整的 HTTP 或 HTTPS 地址。')
+    return urls
+
+
+def test_settings_path(config):
+    return config.with_name('clash-dashboard-test-urls.json')
+
+
+def write_settings(path, settings):
+    temporary = tempfile.NamedTemporaryFile(mode='w', encoding='utf-8',
+                                            dir=path.parent, delete=False)
+    temporary_path = Path(temporary.name)
+    try:
+        with temporary:
+            json.dump(settings, temporary)
+        temporary_path.replace(path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
 
 
 def log(message):
@@ -254,7 +288,9 @@ def open_database(path):
 
 
 def state_key(args):
-    return json.dumps([args.url, args.expected, args.timeout], separators=(',', ':'))
+    urls = sorted(args.urls)
+    target = urls[0] if len(urls) == 1 else urls
+    return json.dumps([target, args.expected, args.timeout], separators=(',', ':'))
 
 
 def save_samples(db, samples, now):
@@ -307,17 +343,26 @@ def subscription_uid():
         return None
 
 
-def round_once(db, stop, uid, *, select=True):
+def config_revision():
+    uid = subscription_uid()
+    try:
+        stat = ARGS.config.stat()
+    except OSError:
+        return uid, None
+    return uid, (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+
+
+def round_once(db, stop, revision):
     group_path = '/proxies/' + quote(ARGS.group, safe='')
     group, identities = snapshot()
     fingerprints = {name: identity[0] for name, identity in identities.items()}
-    query = urlencode({'url': ARGS.url, 'timeout': ARGS.timeout,
-                       'expected': ARGS.expected})
+    queries = [urlencode({'url': url, 'timeout': ARGS.timeout, 'expected': ARGS.expected})
+               for url in ARGS.urls]
     # Probe each distinct configuration only once. Keep current alias if possible.
     representatives = {}
     for name in sorted(fingerprints, key=lambda n: (n != group.get('now'), n)):
         representatives.setdefault(fingerprints[name], name)
-    def probe(name):
+    def probe_url(name, query):
         try:
             result = api('/proxies/' + quote(name, safe='') + '/delay?' + query,
                          timeout=ARGS.timeout / 1000 + 10)
@@ -331,17 +376,20 @@ def round_once(db, stop, uid, *, select=True):
             return 0
         value = result.get('delay', 0) if isinstance(result, dict) else 0
         return value if type(value) is int and 0 < value < 65535 else 0
+
+    def probe(name):
+        delays = [probe_url(name, query) for query in queries]
+        return round(statistics.mean(delays)) if all(delays) else 0
+
     with ThreadPoolExecutor(max_workers=ARGS.workers) as pool:
         delays_by_fp = dict(zip(representatives, pool.map(probe, representatives.values())))
     if stop.is_set():
         return
     latest, after = snapshot()
-    if subscription_uid() != uid or identities != after:
+    if config_revision() != revision or identities != after:
         raise RuntimeError('测速期间节点配置或实例发生变化；丢弃本轮数据')
     now = time.time()
     save_samples(db, delays_by_fp, now)
-    if not select:
-        return
     delays = {name: delays_by_fp[fp] for name, fp in fingerprints.items()}
     history = read_history(db, fingerprints, now)
     current = latest.get('now')
@@ -355,7 +403,7 @@ def round_once(db, stop, uid, *, select=True):
             log(f'[预览] {reason}: {current} -> {best}')
         else:
             final_group, final_ids = snapshot()
-            if (subscription_uid() != uid or final_ids != identities
+            if (config_revision() != revision or final_ids != identities
                     or final_group.get('now') != current):
                 raise RuntimeError('切换前配置或选择已变化，取消切换')
             if stop.is_set():
@@ -395,7 +443,7 @@ class Measurement:
     def run_manual(self):
         try:
             with closing(open_database(ARGS.state)) as db:
-                round_once(db, self.stop, subscription_uid(), select=False)
+                round_once(db, self.stop, config_revision())
             self.message = '手动测速完成。'
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, sqlite3.Error) as exc:
             log(f'手动测速失败: {exc}')
@@ -416,16 +464,16 @@ def run_selection(stop, lock=None):
 
 def selection_loop(db, stop, lock):
     log(f'运行配置: {ARGS.config} | 历史数据库: {ARGS.state}')
-    log(f'启动: {ARGS.group} | {ARGS.url} | 每 {ARGS.interval}s | 历史 {ARGS.window}min')
+    log(f'启动: {ARGS.group} | {", ".join(ARGS.urls)} | 每 {ARGS.interval}s | 历史 {ARGS.window}min')
     while not stop.is_set():
         start = time.monotonic()
-        uid = None
+        revision = config_revision()
         try:
             with lock:
                 if stop.is_set():
                     return 0
-                uid = subscription_uid()
-                round_once(db, stop, uid)
+                revision = config_revision()
+                round_once(db, stop, revision)
         except HTTPError as exc:
             log(f'API HTTP {exc.code}: {exc.reason}；跳过本轮')
             if exc.code in (401, 403):
@@ -441,13 +489,13 @@ def selection_loop(db, stop, lock):
             return 0
         deadline = max(time.monotonic() + 1, start + ARGS.interval)
         while not stop.is_set():
-            current = subscription_uid()
-            if current is not None and current != uid:
+            current = config_revision()
+            if current[1] is not None and current != revision:
                 # Give Verge time to finish regenerating and loading its config.
                 if stop.wait(1):
                     return 0
-                if subscription_uid() == current:
-                    log('检测到订阅切换，立即测速')
+                if config_revision() == current:
+                    log('检测到订阅或运行配置变化，立即测速')
                     break
             remaining = deadline - time.monotonic()
             if remaining <= 0 or stop.wait(min(1, remaining)):
@@ -552,7 +600,6 @@ def create_app(args, measurement):
     from flask import Flask, Response, abort, make_response, redirect, render_template, request, url_for
 
     app = Flask(__name__)
-    test_key = state_key(args)
     settings_path = args.config.with_name('clash-dashboard-subscription.json')
     form_token = secrets.token_urlsafe(32)
     settings_lock = Lock()
@@ -669,15 +716,7 @@ def create_app(args, measurement):
             abort(403)
 
     def write_subscription_settings(settings):
-        temporary = tempfile.NamedTemporaryFile(mode='w', encoding='utf-8',
-                                                dir=settings_path.parent, delete=False)
-        temporary_path = Path(temporary.name)
-        try:
-            with temporary:
-                json.dump(settings, temporary)
-            temporary_path.replace(settings_path)
-        finally:
-            temporary_path.unlink(missing_ok=True)
+        write_settings(settings_path, settings)
 
     @app.post('/subscription-settings')
     def save_subscription():
@@ -787,19 +826,22 @@ def create_app(args, measurement):
         return redirect(url_for('dashboard'), code=303)
 
     @app.get('/')
-    def dashboard():
+    def dashboard(test_error=None, submitted_urls=None):
+        test_key = state_key(args)
         rows = []
         names = defaultdict(list)
         config_error = None
         try:
-            for name, fingerprint in read_nodes(args.config, args.core_home).items():
+            _, identities = snapshot()
+            for name, (fingerprint, _) in identities.items():
                 names[fingerprint].append(name)
-        except (RuntimeError, OSError, TypeError, ValueError):
-            config_error = '无法读取节点名称，表格将显示配置指纹。'
+        except (RuntimeError, OSError, TypeError, ValueError, KeyError):
+            config_error = '暂时无法读取当前策略组的节点。'
 
         latest = None
         db_error = None
-        if args.state.is_file():
+        histories = defaultdict(list)
+        if names and args.state.is_file():
             try:
                 uri = args.state.resolve().as_uri() + '?mode=ro'
                 with closing(sqlite3.connect(uri, uri=True)) as db:
@@ -819,34 +861,57 @@ def create_app(args, measurement):
                 db_error = '暂时无法读取测速数据库。'
                 samples = []
 
-            histories = defaultdict(list)
             for fingerprint, timestamp, delay in samples:
                 histories[fingerprint].append((timestamp, delay))
-            for fingerprint, history in histories.items():
-                timestamp, delay = history[-1]
-                if timestamp != latest:
-                    continue
-                label = ' / '.join(sorted(names[fingerprint])) or fingerprint[:12]
-                score, average, rate, jitter, count = (
-                    metrics(history, args.jitter_weight, args.failure_penalty)
-                    or (None, None, 0, None, len(history))
-                )
-                rows.append({
-                    'label': label, 'delay': delay, 'score': score, 'average': average,
-                    'rate': rate, 'jitter': jitter, 'count': count,
-                })
-            rows.sort(key=lambda row: (
-                row['delay'] <= 0, row['score'] if row['score'] is not None else float('inf'),
-                row['label'],
-            ))
+            latest_fingerprints = {fp for fp, history in histories.items()
+                                   if history[-1][0] == latest}
+            if latest_fingerprints != names.keys():
+                latest = None
+
+        for fingerprint, aliases in names.items():
+            history = histories[fingerprint] if latest is not None else []
+            delay = history[-1][1] if history else None
+            score, average, rate, jitter, count = (
+                metrics(history, args.jitter_weight, args.failure_penalty)
+                or (None, None, 0, None, len(history))
+            )
+            rows.append({
+                'label': ' / '.join(sorted(aliases)), 'delay': delay, 'score': score,
+                'average': average, 'rate': rate, 'jitter': jitter, 'count': count,
+            })
+        rows.sort(key=lambda row: (
+            not row['delay'], row['score'] if row['score'] is not None else float('inf'),
+            row['label'],
+        ))
 
         return render_dashboard(
             'selection', rows=rows, args=args, config_error=config_error,
             db_error=db_error, latest=datetime.fromtimestamp(latest) if latest is not None else None,
-            successful=sum(row['delay'] > 0 for row in rows),
+            successful=sum(bool(row['delay']) for row in rows),
             form_token=form_token, measuring=measurement.lock.locked(),
             measurement_message=measurement.message,
+            test_error=test_error,
+            test_urls_text=submitted_urls if submitted_urls is not None else '\n'.join(args.urls),
         )
+
+    @app.post('/test-settings')
+    def save_test_urls():
+        check_form_token()
+        submitted = request.form.get('urls', '')
+        try:
+            urls = test_urls(submitted.splitlines())
+        except ValueError as exc:
+            return dashboard(str(exc), submitted), 400
+        if not measurement.lock.acquire(blocking=False):
+            return dashboard('测速中，请在本轮结束后保存。', submitted), 409
+        try:
+            write_settings(test_settings_path(args.config), urls)
+            args.urls = urls
+        except OSError:
+            return dashboard('无法保存测试 URL。', submitted), 500
+        finally:
+            measurement.lock.release()
+        return redirect(url_for('dashboard'), code=303)
 
     return app
 
@@ -926,7 +991,7 @@ def install_autostart(args):
     script = Path(__file__).resolve()
     command = ['-B', str(script), '--dashboard',
                '--dry-run' if args.dry_run else '--auto-select']
-    for name in ('api', 'group', 'url', 'expected', 'interval', 'window', 'timeout',
+    for name in ('api', 'group', 'expected', 'interval', 'window', 'timeout',
                  'tolerance', 'jitter_weight', 'failure_penalty', 'retention',
                  'workers', 'port', 'config', 'core_home', 'state'):
         value = getattr(args, name)
@@ -1003,8 +1068,8 @@ def main():
     global ARGS, SECRET, OPENER
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--api', default='http://127.0.0.1:9097')
-    parser.add_argument('--group', default='ChatGPT 自动选节点')
-    parser.add_argument('--url', default='https://chatgpt.com/')
+    parser.add_argument('--group', default='自动选节点')
+    parser.add_argument('--url', action='append', help='测试 URL，可重复指定')
     parser.add_argument('--expected', default='200-399', help='HTTP status range; * accepts any')
     parser.add_argument('--interval', type=int, default=60, help='seconds between round starts')
     parser.add_argument('--window', type=int, default=30, help='history window in minutes')
@@ -1045,13 +1110,24 @@ def main():
             ARGS.core_home = ARGS.core_home.expanduser().resolve()
         if ARGS.state.suffix.lower() == '.json':
             raise RuntimeError('新版使用 SQLite，请指定新的 .sqlite3 历史文件')
+        urls = ARGS.url
+        if urls is None:
+            try:
+                urls = json.loads(test_settings_path(ARGS.config).read_text(encoding='utf-8'))
+            except FileNotFoundError:
+                urls = list(DEFAULT_TEST_URLS)
+        if not isinstance(urls, list) or not all(isinstance(url, str) for url in urls):
+            raise ValueError('测试 URL 配置必须是地址列表。')
+        ARGS.urls = test_urls(urls)
         if ARGS.install:
+            if ARGS.url is not None:
+                write_settings(test_settings_path(ARGS.config), ARGS.urls)
             ARGS.state = ARGS.state.expanduser().resolve()
             install_autostart(ARGS)
             return 0
-        install_verge_script(ARGS.config, ARGS.group, ARGS.url)
+        install_verge_script(ARGS.config, ARGS.group, ARGS.urls[0])
         SECRET = controller_secret(ARGS.config)
-    except (RuntimeError, OSError, sqlite3.Error, subprocess.CalledProcessError) as exc:
+    except (RuntimeError, ValueError, OSError, sqlite3.Error, subprocess.CalledProcessError) as exc:
         log(str(exc))
         return 1
     OPENER = build_opener(ProxyHandler({}))

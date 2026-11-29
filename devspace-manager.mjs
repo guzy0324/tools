@@ -237,8 +237,14 @@ async function worker() {
     tunnel = startChild(process.env.DEVSPACE_CLOUDFLARED ?? 'cloudflared',
       ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${status.port}`], 'tunnel');
     for (let i = 0; i < 600; i++) {
-      if (!alive(tunnel)) throw new Error(tunnel.launchError?.message ?? 'Cloudflare 隧道启动失败。');
       const logs = ['tunnel.log', 'tunnel.error.log'].map(name => fs.readFileSync(path.join(runDir, name), 'utf8')).join('\n');
+      if (!alive(tunnel)) {
+        if (tunnel.launchError) throw tunnel.launchError;
+        const provisioningError = logs.match(/quick tunnel provisioning failed[^\r\n]*/i)?.[0];
+        const logPath = path.join(runDir, 'tunnel.error.log');
+        if (provisioningError) throw new Error(`Cloudflare 隧道启动失败。${provisioningError}`);
+        throw new Error(`Cloudflare 隧道启动失败。请查看 ${logPath}`);
+      }
       const url = logs.match(/https:\/\/[A-Za-z0-9.-]+\.trycloudflare\.com/)?.[0];
       if (url) { status.url = url; break; }
       await sleep(100);

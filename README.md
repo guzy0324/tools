@@ -16,6 +16,8 @@ python clash_dashboard.py --install
 
 看板默认在 `http://127.0.0.1:5050/`。直接运行 `python clash_dashboard.py` 也会同时启动看板和自动选节点。在「转发订阅」勾选「启用转发」后会显示远程订阅和复制链接。远程订阅默认全不选，勾选后才会显示对应链接。每次勾选或取消都会自动保存，重启后自动恢复。
 
+默认策略组为「自动选节点」。测速页可以逐行编辑并保存测试 URL，默认使用 `https://chatgpt.com/` 和 `https://scholar.google.com/`。节点须通过全部地址，本轮延迟取各地址的平均值。也可在命令行重复传入 `--url` 指定测试地址。已注册旧版自启动的用户可重新运行 `python clash_dashboard.py --install` 更新启动参数，然后重启看板并重新应用 Clash Verge 的配置。
+
 可以在每条转发链接下填写并复制完整的别名 URL。自定义 URL 使用看板服务器的 IP 和端口，路径以 `/subscription/` 开头。能访问该服务器且知道完整地址的客户端可以下载订阅。
 
 订阅转发使用 `psutil` 枚举本机网卡，可用 `python -m pip install psutil` 安装。复制的链接优先使用服务器网卡的公网 IPv4，其次使用局域网 IPv4。客户端需要能访问该地址和看板端口。

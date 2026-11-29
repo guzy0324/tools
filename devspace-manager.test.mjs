@@ -35,9 +35,14 @@ test('background lifecycle and multi-root server restart preserve the tunnel', {
   fs.writeFileSync(preload, `
     import fs from 'node:fs'; import path from 'node:path';
     if(path.basename(process.argv[1] ?? '') === 'tunnel') {
-      fs.appendFileSync(process.env.TEST_TUNNEL_PIDS, process.pid+'\\n');
-      console.error('https://fixture-tunnel.trycloudflare.com');
-      await new Promise(()=>setInterval(()=>{},1000));
+      if (process.env.TEST_TUNNEL_RATE_LIMITED) {
+        console.error('quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed');
+        process.exitCode = 1;
+      } else {
+        fs.appendFileSync(process.env.TEST_TUNNEL_PIDS, process.pid+'\\n');
+        console.error('https://fixture-tunnel.trycloudflare.com');
+        await new Promise(()=>setInterval(()=>{},1000));
+      }
     }
   `);
   const env = { ...process.env, DEVSPACE_UPDATE_CHECK: '0', DEVSPACE_CONFIG_DIR: configDir, DEVSPACE_CLOUDFLARED: process.execPath,
@@ -56,6 +61,10 @@ test('background lifecycle and multi-root server restart preserve the tunnel', {
   }
   const pids = file => fs.readFileSync(file, 'utf8').trim().split('\n');
   try {
+    assert.match(await run('status'), /stopped/);
+    env.TEST_TUNNEL_RATE_LIMITED = '1';
+    await assert.rejects(run('serve'), /quick tunnel provisioning failed with status 429: \[10000\] Tunnelstore request failed/);
+    delete env.TEST_TUNNEL_RATE_LIMITED;
     assert.match(await run('status'), /stopped/);
     assert.match(await run('serve'), /Owner password：fixture-secret/);
     const statusOutput = await run('status');

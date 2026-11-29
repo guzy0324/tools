@@ -97,14 +97,21 @@
   <section aria-labelledby="selection-title">
     <header>
       <div>
-        <h2 id="selection-title">{{ '仅测速' if args.dry_run else ('自动切换' if args.auto_select or not args.dashboard else '查看测速记录') }}</h2>
-        <p>{{ args.url }} · {{ args.timeout }} ms 超时 · 评分窗口 {{ args.window }} 分钟</p>
+        <h2 id="selection-title">{{ '仅测速' if args.dry_run else ('自动切换' if args.auto_select or not args.dashboard else '手动测速后择优切换') }}</h2>
+        <p>每个 URL 超时 {{ args.timeout }} ms · 评分窗口 {{ args.window }} 分钟</p>
       </div>
       <form action="{{ url_for('measure_now') }}" method="post">
         <input type="hidden" name="form_token" value="{{ form_token }}">
         <button class="copy-link" type="submit"{% if measuring %} disabled{% endif %}>{{ '测速中…' if measuring else '立即测速' }}</button>
       </form>
     </header>
+    <form action="{{ url_for('save_test_urls') }}" method="post">
+      <input type="hidden" name="form_token" value="{{ form_token }}">
+      <label for="test-urls">测试 URL（每行一个）</label>
+      <textarea id="test-urls" name="urls" rows="3" style="display: block; width: min(100%, 36rem)" spellcheck="false" required>{{ test_urls_text }}</textarea>
+      <button class="copy-link" type="submit">保存测试 URL</button>
+    </form>
+    {% if test_error %}<p role="alert">{{ test_error }}</p>{% endif %}
   <p>最近一轮 {{ latest.strftime('%Y-%m-%d %H:%M:%S') if latest else '暂无记录' }}</p>
   {% if measurement_message and not measuring %}<p role="status">{{ measurement_message }}</p>{% endif %}
   {% if config_error %}<p>{{ config_error }}</p>{% endif %}
@@ -114,7 +121,7 @@
     <div class="metric">独立节点<strong>{{ rows|length }}</strong></div>
     <div class="metric">本轮成功<strong>{{ successful }}</strong></div>
   </section>
-  <p>本轮成功的节点可参与优选，并按历史评分升序排列。</p>
+  {% if latest %}<p>通过全部测试 URL 的节点才参与优选。本轮延迟取各 URL 的平均值，节点按历史评分升序排列。</p>{% endif %}
   <div class="table" tabindex="0" aria-label="节点测速排名">
     <table>
       <thead><tr><th scope="col">节点</th><th scope="col">本轮延迟</th><th scope="col">平均延迟</th><th scope="col">波动</th><th scope="col">成功率</th><th scope="col">样本数</th><th scope="col">评分</th><th scope="col">状态</th></tr></thead>
@@ -125,10 +132,10 @@
           <td>{{ row.delay ~ ' ms' if row.delay else '—' }}</td>
           <td>{{ '%.1f ms'|format(row.average) if row.average is not none else '—' }}</td>
           <td>{{ '%.1f ms'|format(row.jitter) if row.jitter is not none else '—' }}</td>
-          <td>{{ '%.0f%%'|format(row.rate * 100) }}</td>
-          <td>{{ row.count }}</td>
+          <td>{{ '%.0f%%'|format(row.rate * 100) if row.delay is not none else '—' }}</td>
+          <td>{{ row.count if row.delay is not none else '—' }}</td>
           <td>{{ '%.1f'|format(row.score) if row.score is not none else '—' }}</td>
-          <td class="{{ 'pass' if row.delay else 'fail' }}">{{ '本轮成功' if row.delay else '本轮失败' }}</td>
+          <td class="{{ '' if row.delay is none else ('pass' if row.delay else 'fail') }}">{{ '等待测速' if row.delay is none else ('本轮成功' if row.delay else '本轮失败') }}</td>
         </tr>
         {% endfor %}
       </tbody>
@@ -177,7 +184,7 @@
 </script>
 {% else %}
 <script>
-  setTimeout(() => location.reload(), {{ 2000 if measuring else 15000 }});
+  setTimeout(() => location.reload(), {{ 2000 if measuring or config_error or (rows and not latest) else 15000 }});
 </script>
 {% endif %}
 </body>
