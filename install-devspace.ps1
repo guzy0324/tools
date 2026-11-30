@@ -2,7 +2,6 @@
 $ErrorActionPreference = 'Stop'
 $profileFile = $PROFILE.CurrentUserAllHosts
 $entry = (Join-Path $PSScriptRoot 'devspace-control.ps1').Replace("'", "''")
-$legacyEntry = (Join-Path $PSScriptRoot 'devspace.ps1').Replace("'", "''")
 $marker = '# BEGIN managed devspace launcher'
 $content = if (Test-Path -LiteralPath $profileFile) { Get-Content -LiteralPath $profileFile -Raw } else { '' }
 if ($content -and -not (Test-Path -LiteralPath "$profileFile.before-devspace.bak")) {
@@ -10,9 +9,6 @@ if ($content -and -not (Test-Path -LiteralPath "$profileFile.before-devspace.bak
 }
 $block = @"
 $marker
-if (Test-Path Function:\devspace) {
-    if ((Get-Item Function:\devspace).Definition.Contains('$legacyEntry')) { Remove-Item Function:\devspace }
-}
 function global:devspace_serve { & '$entry' serve @args }
 function global:devspace_stop { & '$entry' stop @args }
 function global:devspace_status { & '$entry' status @args }

@@ -17,17 +17,26 @@ const configDir = path.resolve(configuredDir === '~' ? os.homedir()
     ? path.join(os.homedir(), configuredDir.slice(2)) : configuredDir);
 const runDir = path.join(configDir, 'launcher');
 const stateFile = path.join(runDir, 'state.json');
-const configFile = path.join(configDir, 'config.jsonc');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const env = { ...process.env, DEVSPACE_CONFIG_DIR: configDir };
 // Reuse auth.json consistently, as the original launcher did.
 delete env.DEVSPACE_OAUTH_OWNER_TOKEN;
 
 function read(file) { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } }
-function write(file, data) {
+async function write(file, data) {
   const temporary = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(temporary, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
-  fs.renameSync(temporary, file);
+  try {
+    for (let attempt = 0; ; attempt++) {
+      try { fs.renameSync(temporary, file); break; }
+      catch (error) {
+        if (attempt >= 20 || !['EPERM', 'EBUSY', 'EACCES'].includes(error.code)) throw error;
+        await sleep(50);
+      }
+    }
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
 }
 function loadConfig() {
   return JSON.parse(execFileSync(process.execPath, [cli, 'config'], { env, encoding: 'utf8', windowsHide: true }));
@@ -37,12 +46,6 @@ function requireAuth() {
   if (!fs.existsSync(file)) {
     throw new Error(`找不到认证文件：${file}。当前配置目录：${configDir}。请核对 DEVSPACE_CONFIG_DIR；仅首次配置需要运行 devspace init。`);
   }
-}
-function saveConfig(config) {
-  if (fs.existsSync(configFile) && !fs.existsSync(`${configFile}.before-launcher.bak`)) {
-    fs.copyFileSync(configFile, `${configFile}.before-launcher.bak`);
-  }
-  write(configFile, config);
 }
 function canonical(root) {
   return fs.realpathSync.native(root);
@@ -153,7 +156,7 @@ async function healthy(port) {
   });
 }
 
-async function worker() {
+async function worker(initialRoot) {
   let server, tunnel, stopping = false;
   let status = { phase: 'starting', roots: [], port: null };
   const token = randomBytes(32).toString('hex');
@@ -184,18 +187,13 @@ async function worker() {
         if (req.url !== '/serve') throw new Error('未知管理命令');
         if (!alive(tunnel)) throw new Error('隧道已退出，请先运行 devspace_stop，再运行 devspace_serve。');
         const root = canonical(data.root);
-        const config = loadConfig();
-        const roots = config.workspaces.allowedRoots;
-        const added = !roots.some(value => samePath(value, root));
-        if (added) {
-          config.workspaces.allowedRoots = [...roots, root];
-          saveConfig(config);
-        }
-        status.roots = config.workspaces.allowedRoots;
-        if (added || !alive(server)) {
+        const added = !status.roots.some(value => samePath(value, root));
+        if (added || status.phase !== 'running' || !alive(server)) {
+          const roots = added ? [...status.roots, root] : status.roots;
           status.phase = 'restarting';
           await stopChild(server);
-          await startServer();
+          await startServer(roots);
+          status.roots = roots;
         }
         return { ...status, added };
       });
@@ -206,9 +204,10 @@ async function worker() {
     } catch (error) { reply(500, { error: error.message }); }
   });
   control.requestTimeout = 10000;
-  async function startServer() {
+  async function startServer(roots) {
     if (!await portFree(status.port)) throw new Error(`端口 ${status.port} 被其他进程占用。`);
-    server = startChild(process.execPath, [cli, 'serve'], 'server');
+    const entry = fileURLToPath(new URL('./devspace-runtime-server.mjs', import.meta.url));
+    server = startChild(process.execPath, [entry, cli, status.url, ...roots], 'server');
     for (let i = 0; i < 300; i++) {
       if (!alive(server)) throw new Error(server.launchError?.message ?? 'Server 启动失败，请查看 server.error.log');
       if (await healthy(status.port)) { status.phase = 'running'; delete status.error; return; }
@@ -230,7 +229,7 @@ async function worker() {
     const config = loadConfig();
     requireAuth();
     status.port = config.server.port;
-    status.roots = config.workspaces.allowedRoots;
+    const root = canonical(initialRoot);
     if (!await portFree(status.port)) throw new Error(`端口 ${status.port} 已被占用，请先停止旧的前台 server。`);
     // Truncate only tunnel logs; retaining old URLs would select the previous tunnel.
     for (const name of ['tunnel.log', 'tunnel.error.log']) fs.writeFileSync(path.join(runDir, name), '');
@@ -250,14 +249,15 @@ async function worker() {
       await sleep(100);
     }
     if (!status.url) throw new Error('60 秒内未获取到 Cloudflare 公网地址。');
-    config.server.publicBaseUrl = status.url;
-    saveConfig(config);
-    await startServer();
+    await startServer([root]);
+    status.roots = [root];
   })();
   queue.catch(() => {});
   await new Promise(resolve => control.listen(0, '127.0.0.1', resolve));
-  write(stateFile, { controlPort: control.address().port, token, workerPid: process.pid });
-  try { await queue; }
+  try {
+    await write(stateFile, { controlPort: control.address().port, token, workerPid: process.pid });
+    await queue;
+  }
   catch (error) { await cleanup(error); throw error; }
   const monitor = setInterval(() => {
     if (!stopping && status.phase !== 'updating' && (!alive(tunnel) || !alive(server))) {
@@ -270,7 +270,7 @@ async function worker() {
 
 async function main() {
   if (!cli) throw new Error('缺少官方 CLI 路径，请通过 devspace-control.ps1 调用。');
-  if (command === '__worker') return worker();
+  if (command === '__worker') return worker(args[0]);
   if (!['serve', 'start', 'stop', 'status'].includes(command)) {
     const child = spawn(process.execPath, [cli, command, ...args], { stdio: 'inherit', windowsHide: true });
     child.on('error', error => { console.error(error.message); process.exitCode = 1; });
@@ -300,14 +300,9 @@ async function main() {
       afterInstall: async () => { if (running) await request(running.state, 'serve', { root }); },
     });
     if (!running) {
-      const config = loadConfig();
-      requireAuth();
-      if (!config.workspaces.allowedRoots.some(value => samePath(value, root))) {
-        config.workspaces.allowedRoots.push(root); saveConfig(config);
-      }
       const log = fs.openSync(path.join(runDir, 'manager.log'), 'a');
       const errorLog = fs.openSync(path.join(runDir, 'manager.error.log'), 'a');
-      const child = spawn(process.execPath, [fileURLToPath(import.meta.url), '--cli', cli, '__worker'],
+      const child = spawn(process.execPath, [fileURLToPath(import.meta.url), '--cli', cli, '__worker', root],
         { env, detached: true, windowsHide: true, stdio: ['ignore', log, errorLog] });
       child.on('error', error => { console.error(error.message); });
       child.unref(); fs.closeSync(log); fs.closeSync(errorLog);

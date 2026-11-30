@@ -18,19 +18,47 @@ test('background lifecycle and multi-root server restart preserve the tunnel', {
   const port = listener.address().port;
   await new Promise(resolve => listener.close(resolve));
   const configFile = path.join(configDir, 'config.jsonc');
-  fs.writeFileSync(configFile, JSON.stringify({ server: { port, publicBaseUrl: 'https://previous.example' },
-    workspaces: { allowedRoots: [] }, subagents: { enabled: false } }));
-  fs.writeFileSync(path.join(configDir, 'auth.json'), '{"ownerToken":"fixture-secret"}');
-  const cli = path.join(temporary, 'cli.mjs');
-  fs.writeFileSync(cli, `
-    import fs from 'node:fs'; import path from 'node:path'; import http from 'node:http';
-    const config=JSON.parse(fs.readFileSync(path.join(process.env.DEVSPACE_CONFIG_DIR,'config.jsonc')));
-    if(process.argv[2]==='config') console.log(JSON.stringify(config));
-    else if(process.argv[2]==='serve') {
-      fs.appendFileSync(process.env.TEST_SERVER_PIDS, process.pid+'\\n');
-      http.createServer((req,res)=>{res.writeHead(401);res.end('fixture')}).listen(config.server.port,'127.0.0.1');
-    } else console.log('forwarded:'+process.argv.slice(2).join(' '));
+  const originalConfig = JSON.stringify({ server: { port, publicBaseUrl: 'https://previous.example' },
+    workspaces: { allowedRoots: [temporary] }, subagents: { enabled: false } });
+  fs.writeFileSync(configFile, originalConfig);
+  const authFile = path.join(configDir, 'auth.json');
+  fs.writeFileSync(authFile, '{"ownerToken":"fixture-secret"}');
+  const bin = path.join(temporary, 'bin');
+  const dist = path.join(temporary, 'dist');
+  fs.mkdirSync(bin);
+  fs.mkdirSync(dist);
+  fs.writeFileSync(path.join(temporary, 'package.json'), '{"type":"module"}');
+  const cli = path.join(bin, 'cli.mjs');
+  fs.writeFileSync(path.join(dist, 'config.js'), `
+    import fs from 'node:fs'; import path from 'node:path';
+    export function storedConfig() {
+      return JSON.parse(fs.readFileSync(path.join(process.env.DEVSPACE_CONFIG_DIR,'config.jsonc')));
+    }
+    export function loadConfig() {
+      const config = storedConfig();
+      return { port: config.server.port, host: '127.0.0.1', allowedHosts: [],
+        publicBaseUrl: config.server.publicBaseUrl, allowedRoots: config.workspaces.allowedRoots };
+    }
   `);
+  fs.writeFileSync(cli, `
+    import { storedConfig } from '../dist/config.js';
+    if (process.argv[2] === 'config') console.log(JSON.stringify(storedConfig()));
+    else console.log('forwarded:' + process.argv.slice(2).join(' '));
+  `);
+  fs.writeFileSync(path.join(dist, 'server.js'), `
+    import fs from 'node:fs'; import http from 'node:http';
+    export function configureHttpServer() {}
+    export function createServer(config) {
+      fs.appendFileSync(process.env.TEST_SERVER_PIDS, process.pid + '\\n');
+      fs.writeFileSync(process.env.TEST_RUNTIME_CONFIG, JSON.stringify(config));
+      const app = http.createServer((_req, res) => { res.writeHead(401); res.end('fixture'); });
+      return { app, close() {} };
+    }
+  `);
+  fs.writeFileSync(path.join(dist, 'server-shutdown.js'),
+    'export async function shutdownHttpServer(server, close) { server.close(); await close(); }');
+  fs.writeFileSync(path.join(dist, 'worktree-prune.js'),
+    'export async function pruneStaleManagedWorktrees() { return { isErr: () => false }; }');
   const preload = path.join(temporary, 'tunnel.mjs');
   fs.writeFileSync(preload, `
     import fs from 'node:fs'; import path from 'node:path';
@@ -47,7 +75,7 @@ test('background lifecycle and multi-root server restart preserve the tunnel', {
   `);
   const env = { ...process.env, DEVSPACE_UPDATE_CHECK: '0', DEVSPACE_CONFIG_DIR: configDir, DEVSPACE_CLOUDFLARED: process.execPath,
     NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`, TEST_SERVER_PIDS: path.join(temporary, 'servers'),
-    TEST_TUNNEL_PIDS: path.join(temporary, 'tunnels') };
+    TEST_TUNNEL_PIDS: path.join(temporary, 'tunnels'), TEST_RUNTIME_CONFIG: path.join(temporary, 'runtime.json') };
   const manager = fileURLToPath(new URL('./devspace-manager.mjs', import.meta.url));
   async function run(command, cwd = projectA) {
     return new Promise((resolve, reject) => {
@@ -81,12 +109,12 @@ test('background lifecycle and multi-root server restart preserve the tunnel', {
     await run('serve', projectB);
     assert.equal(pids(env.TEST_SERVER_PIDS).length, 2, 'new directory restarts server');
     assert.equal(pids(env.TEST_TUNNEL_PIDS).length, 1, 'tunnel stays alive');
-    const updated = JSON.parse(fs.readFileSync(configFile));
-    assert.deepEqual(updated.workspaces.allowedRoots, [fs.realpathSync.native(projectA), fs.realpathSync.native(projectB)]);
-    assert.equal(updated.server.port, port);
-    assert.equal(updated.server.publicBaseUrl, 'https://fixture-tunnel.trycloudflare.com');
-    assert.deepEqual(updated.subagents, { enabled: false });
-    assert.equal(JSON.parse(fs.readFileSync(path.join(configDir, 'auth.json'))).ownerToken, 'fixture-secret');
+    const runtime = JSON.parse(fs.readFileSync(env.TEST_RUNTIME_CONFIG));
+    assert.deepEqual(runtime.allowedRoots, [fs.realpathSync.native(projectA), fs.realpathSync.native(projectB)]);
+    assert.equal(runtime.port, port);
+    assert.equal(runtime.publicBaseUrl, 'https://fixture-tunnel.trycloudflare.com');
+    assert.equal(fs.readFileSync(configFile, 'utf8'), originalConfig);
+    assert.equal(JSON.parse(fs.readFileSync(authFile)).ownerToken, 'fixture-secret');
     assert.match(await run('doctor'), /forwarded:doctor/);
     await run('stop');
     assert.match(await run('status'), /stopped/);
@@ -96,12 +124,13 @@ test('background lifecycle and multi-root server restart preserve the tunnel', {
     await run('stop');
     await run('serve', projectB);
     assert.equal(pids(env.TEST_TUNNEL_PIDS).length, 2);
-    assert.equal(JSON.parse(fs.readFileSync(configFile)).workspaces.allowedRoots.length, 2);
+    assert.deepEqual(JSON.parse(fs.readFileSync(env.TEST_RUNTIME_CONFIG)).allowedRoots, [fs.realpathSync.native(projectB)]);
+    assert.equal(fs.readFileSync(configFile, 'utf8'), originalConfig);
     await run('stop');
     env.DEVSPACE_CLOUDFLARED = path.join(temporary, 'does-not-exist.exe');
     await assert.rejects(run('serve'));
     assert.match(await run('status'), /stopped/);
-    fs.unlinkSync(path.join(configDir, 'auth.json'));
+    fs.unlinkSync(authFile);
     await assert.rejects(run('serve'), error => {
       assert.ok(error.message.includes(path.join(configDir, 'auth.json')));
       assert.ok(error.message.includes('DEVSPACE_CONFIG_DIR'));

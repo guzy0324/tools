@@ -40,17 +40,17 @@ devspace_status    # 查看运行状态、MCP 地址、进程、开放目录及�
 devspace_stop      # 停止此管理器启动的 server 和隧道
 ```
 
-运行 `devspace_serve` 后可以关闭终端。进入其他项目目录再次执行 `devspace_serve`，会将该目录追加到同一份 `workspaces.allowedRoots`，只重启 server，保留隧道、端口和 MCP 地址。同目录重复调用不重启。配置中的其他 allowed roots 会保留。
+运行 `devspace_serve` 后可以关闭终端。新启动的后台管理进程从当前目录开始授权，进入其他项目目录执行 `devspace_serve` 会追加目录。授权列表和隧道地址通过运行时配置传给 server，保存在本次后台会话中。新增目录时只重启 server，保留隧道、端口和 MCP 地址。同目录重复调用不重启。后台管理进程重启后重新从当前目录开始授权。
 
 每次 `devspace_serve` 会先检查 npm 上的 DevSpace 最新版本；有更新时在当前终端询问是否安装，默认不更新。网络检查失败会继续启动。后台运行中更新时，仅暂停并重启 server，保留隧道。非交互调用默认跳过安装，可设置 `$env:DEVSPACE_UPDATE='y'` 自动安装更新，或 `$env:DEVSPACE_UPDATE='n'` 只检查不安装；`$env:DEVSPACE_UPDATE_CHECK='0'` 完全跳过检查。
 
 `devspace_stop` 后再次 `devspace_serve` 会创建新的 Quick Tunnel，公网地址可能改变。Server 重启期间连接会短暂中断；客户端可能需要重连。后台服务不会随系统重启自动启动。
 
-使用官方 `~/.devspace/config.jsonc` 和 `auth.json`，也支持通过 `DEVSPACE_CONFIG_DIR` 选择另一套配置。首次使用前运行 `devspace init`。首次修改配置前会备份为 `config.jsonc.before-launcher.bak`；配置经官方 CLI 读取和校验，写回时转为无注释的 JSON。
+使用官方 `~/.devspace/config.jsonc` 和 `auth.json`，也支持通过 `DEVSPACE_CONFIG_DIR` 选择另一套配置。首次使用前运行 `devspace init`。启动器读取配置和认证信息，授权列表和隧道地址仅在运行时生效。
 
 `devspace_status` 只检查本机进程及 server，不代表公网隧道端到端可用。日志位于配置目录下的 `launcher/`。Server 退出后可用 `devspace_serve` 重启；隧道退出后使用 `devspace_stop`、`devspace_serve` 重新启动。
 
-安装器在当前用户的 PowerShell AllHosts profile 中添加三个独立函数：`devspace_serve`、`devspace_stop`、`devspace_status`，并移除之前安装的 `devspace` 覆盖。官方 `devspace` 命令保持原样，可继续使用 `devspace init`、`devspace doctor` 等子命令。既有前台进程不由此管理器接管，切换前请在原窗口停止它们。
+安装器在当前用户的 PowerShell AllHosts profile 中注册 `devspace_serve`、`devspace_stop` 和 `devspace_status`。使用官方 `devspace` 命令运行 `init`、`doctor` 等子命令。
 
 测试：
 
