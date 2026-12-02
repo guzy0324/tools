@@ -30,7 +30,7 @@ import webbrowser
 
 
 TRAY_ICON = Path(__file__).resolve().parent / 'assets' / 'clash-dashboard.png'
-DEFAULT_TEST_URLS = ('https://chatgpt.com/', 'https://scholar.google.com/')
+DEFAULT_TEST_URLS = ('https://chatgpt.com/', 'https://www.gstatic.com/generate_204')
 
 
 def test_urls(values):
