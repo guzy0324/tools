@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import ipaddress
 import logging
+import math
 import re
 import secrets
 import socket
@@ -84,14 +85,20 @@ def api(path, method='GET', data=None, timeout=20):
     return json.loads(raw) if raw else None
 
 
-def metrics(samples, jitter_weight, failure_penalty):
+def traffic_multiplier(name):
+    match = re.search(r'(?<![\d.])(\d+(?:\.\d+)?)\s*倍率', name)
+    value = float(match[1]) if match else 1.0
+    return value if math.isfinite(value) else 1.0
+
+
+def metrics(samples, jitter_weight, failure_penalty, multiplier_penalty):
     good = [delay for _, delay in samples if delay > 0]
     if not good:
         return None
     rate = len(good) / len(samples)
     avg = statistics.mean(good)
     jitter = statistics.pstdev(good)
-    score = avg + jitter_weight * jitter + failure_penalty * (1 - rate)
+    score = avg + jitter_weight * jitter + failure_penalty * (1 - rate) + multiplier_penalty
     return score, avg, rate, jitter, len(samples)
 
 
@@ -342,9 +349,10 @@ def round_once(db, stop, revision):
     fingerprints = {name: identity[0] for name, identity in identities.items()}
     queries = [urlencode({'url': url, 'timeout': ARGS.timeout, 'expected': ARGS.expected})
                for url in ARGS.urls]
-    # Probe each distinct configuration only once. Keep current alias if possible.
+    # Share probe results between aliases and prefer the lowest-cost alias.
     representatives = {}
-    for name in sorted(fingerprints, key=lambda n: (n != group.get('now'), n)):
+    multipliers = {name: traffic_multiplier(name) for name in fingerprints}
+    for name in sorted(fingerprints, key=lambda n: (multipliers[n], n != group.get('now'), n)):
         representatives.setdefault(fingerprints[name], name)
     def probe_url(name, query):
         try:
@@ -372,7 +380,7 @@ def round_once(db, stop, revision):
     cutoff = now - ARGS.window * 60
     recent = {fp: [sample for sample in samples if sample[0] >= cutoff]
               for fp, samples in history.items()}
-    initial = {fp: name for fp, name in representatives.items()
+    initial = {fp: current if fp == current_fp else name for fp, name in representatives.items()
                if fp == current_fp or not recent[fp]}
     with ThreadPoolExecutor(max_workers=ARGS.workers) as pool:
         delays_by_fp = dict(zip(initial, pool.map(probe, initial.values())))
@@ -381,15 +389,18 @@ def round_once(db, stop, revision):
         recent[fp].append((now, delay))
 
     current_delay = delays_by_fp.get(current_fp, 0)
-    current_stats = metrics(recent.get(current_fp, []),
-                            ARGS.jitter_weight, ARGS.failure_penalty)
+    def score_samples(name, samples):
+        return metrics(samples, ARGS.jitter_weight, ARGS.failure_penalty,
+                       multipliers[name] * ARGS.multiplier_penalty)
+
+    current_stats = score_samples(current, recent[current_fp]) if current_delay else None
     candidates = []
     for fp, name in representatives.items():
-        if fp == current_fp or delays_by_fp.get(fp) == 0:
+        if name == current or delays_by_fp.get(fp) == 0:
             continue
-        stats = metrics(recent[fp], ARGS.jitter_weight, ARGS.failure_penalty)
+        stats = score_samples(name, recent[fp])
         if not current_delay and stats is None:
-            stats = metrics(history[fp], ARGS.jitter_weight, ARGS.failure_penalty)
+            stats = score_samples(name, history[fp])
         score = stats[0] if stats else float('inf')
         if not current_delay or current_stats[0] - score > ARGS.tolerance:
             candidates.append((score, name, fp))
@@ -405,7 +416,7 @@ def round_once(db, stop, revision):
             recent[fp].append((now, delay))
         if not delays_by_fp[fp]:
             continue
-        stats = metrics(recent[fp], ARGS.jitter_weight, ARGS.failure_penalty)
+        stats = score_samples(name, recent[fp])
         if not current_delay or current_stats[0] - stats[0] > ARGS.tolerance:
             best = name
             reason = ('历史综合评分优选' if current_delay else '当前节点不可用，故障切换')
@@ -885,14 +896,17 @@ def create_app(args, measurement):
             for fingerprint, timestamp, delay in samples:
                 histories[fingerprint].append((timestamp, delay))
         for fingerprint, aliases in names.items():
+            multiplier = min(map(traffic_multiplier, aliases))
             history = histories[fingerprint] if latest is not None else []
             delay = history[-1][1] if history else None
             score, average, rate, jitter, count = (
-                metrics(history, args.jitter_weight, args.failure_penalty)
+                metrics(history, args.jitter_weight, args.failure_penalty,
+                        multiplier * args.multiplier_penalty)
                 or (None, None, 0, None, len(history))
             )
             rows.append({
                 'label': ' / '.join(sorted(aliases)), 'delay': delay, 'score': score,
+                'multiplier': multiplier,
                 'average': average, 'rate': rate, 'jitter': jitter, 'count': count,
                 'tested_this_round': bool(history and history[-1][0] == latest),
             })
@@ -1009,7 +1023,7 @@ def install_autostart(args):
     command = ['-B', str(script), '--dashboard',
                '--dry-run' if args.dry_run else '--auto-select']
     for name in ('api', 'group', 'expected', 'interval', 'window', 'timeout',
-                 'tolerance', 'jitter_weight', 'failure_penalty', 'retention',
+                 'tolerance', 'jitter_weight', 'failure_penalty', 'multiplier_penalty', 'retention',
                  'workers', 'port', 'config', 'core_home', 'state'):
         value = getattr(args, name)
         if value is not None:
@@ -1094,6 +1108,8 @@ def main():
     parser.add_argument('--tolerance', type=float, default=30, help='minimum score improvement')
     parser.add_argument('--jitter-weight', type=float, default=0.5)
     parser.add_argument('--failure-penalty', type=float, default=5000)
+    parser.add_argument('--multiplier-penalty', type=float, default=100,
+                        help='score penalty per 1x traffic multiplier')
     parser.add_argument('--state', type=Path, default=Path(__file__).resolve().with_name('clash_history.sqlite3'))
     parser.add_argument('--config', type=Path, help='path to generated clash-verge.yaml')
     parser.add_argument('--core-home', type=Path, help='Mihomo home directory for relative provider paths')
@@ -1108,6 +1124,8 @@ def main():
     parser.add_argument('--port', type=int, default=5050, help='看板端口')
     parser.add_argument('--no-tray', action='store_true', help='只启动网页服务')
     ARGS = parser.parse_args()
+    if not math.isfinite(ARGS.multiplier_penalty) or ARGS.multiplier_penalty < 0:
+        parser.error('--multiplier-penalty 必须是非负有限数值')
     if ARGS.install:
         if ARGS.once:
             parser.error('--install 不能与 --once 同用')

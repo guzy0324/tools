@@ -121,14 +121,14 @@
     <div class="metric">独立节点<strong>{{ rows|length }}</strong></div>
     <div class="metric">本轮成功<strong>{{ successful }}</strong></div>
   </section>
-  {% if latest %}<p>每次测得的延迟取各测试 URL 的平均值。</p>{% endif %}
+  {% if latest %}<p>每次测得的延迟取各测试 URL 的平均值。评分每 1 倍流量倍率加 {{ '%g'|format(args.multiplier_penalty) }} 分，未标注倍率按 1 倍计。</p>{% endif %}
   <div class="table" tabindex="0" aria-label="节点测速排名">
     <table>
       <thead><tr><th scope="col">节点</th><th scope="col">最近延迟</th><th scope="col">平均延迟</th><th scope="col">波动</th><th scope="col">成功率</th><th scope="col">样本数</th><th scope="col">评分</th><th scope="col">状态</th></tr></thead>
       <tbody>
         {% for row in rows %}
         <tr>
-          <td>{{ row.label }}</td>
+          <td>{{ row.label }} <small>({{ '%g'|format(row.multiplier) }} 倍)</small></td>
           <td>{{ row.delay ~ ' ms' if row.delay else '—' }}</td>
           <td>{{ '%.1f ms'|format(row.average) if row.average is not none else '—' }}</td>
           <td>{{ '%.1f ms'|format(row.jitter) if row.jitter is not none else '—' }}</td>
