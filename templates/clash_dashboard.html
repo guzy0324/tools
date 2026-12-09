@@ -121,10 +121,10 @@
     <div class="metric">独立节点<strong>{{ rows|length }}</strong></div>
     <div class="metric">本轮成功<strong>{{ successful }}</strong></div>
   </section>
-  {% if latest %}<p>通过全部测试 URL 的节点才参与优选。本轮延迟取各 URL 的平均值，节点按历史评分升序排列。</p>{% endif %}
+  {% if latest %}<p>每次测得的延迟取各测试 URL 的平均值。</p>{% endif %}
   <div class="table" tabindex="0" aria-label="节点测速排名">
     <table>
-      <thead><tr><th scope="col">节点</th><th scope="col">本轮延迟</th><th scope="col">平均延迟</th><th scope="col">波动</th><th scope="col">成功率</th><th scope="col">样本数</th><th scope="col">评分</th><th scope="col">状态</th></tr></thead>
+      <thead><tr><th scope="col">节点</th><th scope="col">最近延迟</th><th scope="col">平均延迟</th><th scope="col">波动</th><th scope="col">成功率</th><th scope="col">样本数</th><th scope="col">评分</th><th scope="col">状态</th></tr></thead>
       <tbody>
         {% for row in rows %}
         <tr>
@@ -135,7 +135,7 @@
           <td>{{ '%.0f%%'|format(row.rate * 100) if row.delay is not none else '—' }}</td>
           <td>{{ row.count if row.delay is not none else '—' }}</td>
           <td>{{ '%.1f'|format(row.score) if row.score is not none else '—' }}</td>
-          <td class="{{ '' if row.delay is none else ('pass' if row.delay else 'fail') }}">{{ '等待测速' if row.delay is none else ('本轮成功' if row.delay else '本轮失败') }}</td>
+          <td class="{{ ('pass' if row.delay else 'fail') if row.tested_this_round else '' }}">{{ ('本轮成功' if row.delay else '本轮失败') if row.tested_this_round else '本轮未测' }}</td>
         </tr>
         {% endfor %}
       </tbody>

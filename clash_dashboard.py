@@ -95,22 +95,6 @@ def metrics(samples, jitter_weight, failure_penalty):
     return score, avg, rate, jitter, len(samples)
 
 
-def select_node(history, delays, current):
-    # Only nodes that passed this round can be selected.
-    rows = [(name, metrics(history[name], ARGS.jitter_weight, ARGS.failure_penalty))
-            for name in delays if delays[name] > 0]
-    rows.sort(key=lambda row: (row[1][0], row[0]))
-    if not rows:
-        return None, rows, '本轮所有节点失败，保持当前选择'
-    best, best_stats = rows[0]
-    if delays.get(current, 0) <= 0:
-        return best, rows, '当前节点不可用，故障切换'
-    current_stats = metrics(history[current], ARGS.jitter_weight, ARGS.failure_penalty)
-    if current_stats[0] - best_stats[0] > ARGS.tolerance:
-        return best, rows, '历史综合评分优选'
-    return current, rows, '当前节点仍在切换容差内'
-
-
 def fingerprint(proxy):
     """Hash every top-level field except the display name; preserve nested names."""
     data = {k: v for k, v in proxy.items() if k != 'name'}
@@ -302,13 +286,13 @@ def save_samples(db, samples, now):
                    (now - ARGS.retention * 86400,))
 
 
-def read_history(db, fingerprints, now):
+def read_history(db, fingerprints, now, minutes):
     key = state_key(ARGS)
     result = {}
     for fp in set(fingerprints.values()):
         result[fp] = db.execute('SELECT timestamp, delay FROM speed_history '
             'WHERE fingerprint=? AND test_key=? AND timestamp BETWEEN ? AND ? '
-            'ORDER BY timestamp', (fp, key, now - ARGS.window * 60, now)).fetchall()
+            'ORDER BY timestamp', (fp, key, now - minutes * 60, now)).fetchall()
     return {name: result[fp] for name, fp in fingerprints.items()}
 
 
@@ -381,23 +365,59 @@ def round_once(db, stop, revision):
         delays = [probe_url(name, query) for query in queries]
         return round(statistics.mean(delays)) if all(delays) else 0
 
+    now = time.time()
+    history = read_history(db, representatives, now, ARGS.retention * 1440)
+    current = group.get('now')
+    current_fp = fingerprints.get(current)
+    cutoff = now - ARGS.window * 60
+    recent = {fp: [sample for sample in samples if sample[0] >= cutoff]
+              for fp, samples in history.items()}
+    initial = {fp: name for fp, name in representatives.items()
+               if fp == current_fp or not recent[fp]}
     with ThreadPoolExecutor(max_workers=ARGS.workers) as pool:
-        delays_by_fp = dict(zip(representatives, pool.map(probe, representatives.values())))
+        delays_by_fp = dict(zip(initial, pool.map(probe, initial.values())))
+
+    for fp, delay in delays_by_fp.items():
+        recent[fp].append((now, delay))
+
+    current_delay = delays_by_fp.get(current_fp, 0)
+    current_stats = metrics(recent.get(current_fp, []),
+                            ARGS.jitter_weight, ARGS.failure_penalty)
+    candidates = []
+    for fp, name in representatives.items():
+        if fp == current_fp or delays_by_fp.get(fp) == 0:
+            continue
+        stats = metrics(recent[fp], ARGS.jitter_weight, ARGS.failure_penalty)
+        if not current_delay and stats is None:
+            stats = metrics(history[fp], ARGS.jitter_weight, ARGS.failure_penalty)
+        score = stats[0] if stats else float('inf')
+        if not current_delay or current_stats[0] - score > ARGS.tolerance:
+            candidates.append((score, name, fp))
+
+    best = current
+    reason = ('当前节点仍在切换容差内' if current_delay
+              else '无可用备用节点，保持当前选择')
+    for _, name, fp in sorted(candidates):
+        if stop.is_set():
+            return
+        if fp not in delays_by_fp:
+            delay = delays_by_fp[fp] = probe(name)
+            recent[fp].append((now, delay))
+        if not delays_by_fp[fp]:
+            continue
+        stats = metrics(recent[fp], ARGS.jitter_weight, ARGS.failure_penalty)
+        if not current_delay or current_stats[0] - stats[0] > ARGS.tolerance:
+            best = name
+            reason = ('历史综合评分优选' if current_delay else '当前节点不可用，故障切换')
+            break
     if stop.is_set():
         return
     latest, after = snapshot()
-    if config_revision() != revision or identities != after:
+    if config_revision() != revision or identities != after or latest.get('now') != current:
         raise RuntimeError('测速期间节点配置或实例发生变化；丢弃本轮数据')
     now = time.time()
     save_samples(db, delays_by_fp, now)
-    delays = {name: delays_by_fp[fp] for name, fp in fingerprints.items()}
-    history = read_history(db, fingerprints, now)
-    current = latest.get('now')
-    best, rows, reason = select_node(history, delays, current)
-    log(f'成功 {sum(d > 0 for d in delays_by_fp.values())}/{len(delays_by_fp)} 个独立指纹，当前: {current}')
-    for name, (score, avg, rate, jitter, count) in rows[:5]:
-        log(f'  {name} [{fingerprints[name][:12]}] | 最新 {delays[name]}ms | 均值 {avg:.1f}ms | '
-            f'成功率 {rate:.0%} | 波动 {jitter:.1f}ms | 评分 {score:.1f} | {count}次')
+    log(f'成功 {sum(d > 0 for d in delays_by_fp.values())}/{len(delays_by_fp)} 个已测节点，当前: {current}')
     if best and best != current:
         if ARGS.dry_run:
             log(f'[预览] {reason}: {current} -> {best}')
@@ -850,10 +870,11 @@ def create_app(args, measurement):
                         'SELECT MAX(timestamp) FROM speed_history WHERE test_key = ?', (test_key,)
                     ).fetchone()
                     if latest is not None:
+                        now = time.time()
                         samples = db.execute(
                             'SELECT fingerprint, timestamp, delay FROM speed_history '
                             'WHERE test_key = ? AND timestamp BETWEEN ? AND ? ORDER BY timestamp',
-                            (test_key, latest - args.window * 60, latest),
+                            (test_key, now - args.window * 60, now),
                         ).fetchall()
                     else:
                         samples = []
@@ -863,11 +884,6 @@ def create_app(args, measurement):
 
             for fingerprint, timestamp, delay in samples:
                 histories[fingerprint].append((timestamp, delay))
-            latest_fingerprints = {fp for fp, history in histories.items()
-                                   if history[-1][0] == latest}
-            if latest_fingerprints != names.keys():
-                latest = None
-
         for fingerprint, aliases in names.items():
             history = histories[fingerprint] if latest is not None else []
             delay = history[-1][1] if history else None
@@ -878,6 +894,7 @@ def create_app(args, measurement):
             rows.append({
                 'label': ' / '.join(sorted(aliases)), 'delay': delay, 'score': score,
                 'average': average, 'rate': rate, 'jitter': jitter, 'count': count,
+                'tested_this_round': bool(history and history[-1][0] == latest),
             })
         rows.sort(key=lambda row: (
             not row['delay'], row['score'] if row['score'] is not None else float('inf'),
@@ -887,7 +904,7 @@ def create_app(args, measurement):
         return render_dashboard(
             'selection', rows=rows, args=args, config_error=config_error,
             db_error=db_error, latest=datetime.fromtimestamp(latest) if latest is not None else None,
-            successful=sum(bool(row['delay']) for row in rows),
+            successful=sum(bool(row['delay']) and row['tested_this_round'] for row in rows),
             form_token=form_token, measuring=measurement.lock.locked(),
             measurement_message=measurement.message,
             test_error=test_error,
@@ -1072,7 +1089,7 @@ def main():
     parser.add_argument('--url', action='append', help='测试 URL，可重复指定')
     parser.add_argument('--expected', default='200-399', help='HTTP status range; * accepts any')
     parser.add_argument('--interval', type=int, default=60, help='seconds between round starts')
-    parser.add_argument('--window', type=int, default=30, help='history window in minutes')
+    parser.add_argument('--window', type=int, default=1440, help='history window in minutes')
     parser.add_argument('--timeout', type=int, default=5000, help='probe timeout in ms')
     parser.add_argument('--tolerance', type=float, default=30, help='minimum score improvement')
     parser.add_argument('--jitter-weight', type=float, default=0.5)
