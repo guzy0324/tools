@@ -296,11 +296,11 @@ def save_samples(db, samples, now):
 def read_history(db, fingerprints, now, minutes):
     key = state_key(ARGS)
     result = {}
-    for fp in set(fingerprints.values()):
+    for fp in fingerprints:
         result[fp] = db.execute('SELECT timestamp, delay FROM speed_history '
             'WHERE fingerprint=? AND test_key=? AND timestamp BETWEEN ? AND ? '
             'ORDER BY timestamp', (fp, key, now - minutes * 60, now)).fetchall()
-    return {name: result[fp] for name, fp in fingerprints.items()}
+    return result
 
 
 def snapshot():
@@ -374,7 +374,7 @@ def round_once(db, stop, revision):
         return round(statistics.mean(delays)) if all(delays) else 0
 
     now = time.time()
-    history = read_history(db, representatives, now, ARGS.retention * 1440)
+    history = read_history(db, representatives.keys(), now, ARGS.retention * 1440)
     current = group.get('now')
     current_fp = fingerprints.get(current)
     cutoff = now - ARGS.window * 60
