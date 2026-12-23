@@ -21,7 +21,7 @@ import time
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, build_opener, ProxyHandler
 from urllib.error import HTTPError
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import defaultdict
 from contextlib import closing
 from datetime import datetime
@@ -382,67 +382,79 @@ def round_once(db, stop, revision):
               for fp, samples in history.items()}
     initial = {fp: current if fp == current_fp else name for fp, name in representatives.items()
                if fp == current_fp or not recent[fp]}
-    with ThreadPoolExecutor(max_workers=ARGS.workers) as pool:
-        delays_by_fp = dict(zip(initial, pool.map(probe, initial.values())))
+    actual = current
+    delays_by_fp = {}
+    scores = {}
 
-    for fp, delay in delays_by_fp.items():
+    def validate():
+        latest, after = snapshot()
+        if config_revision() != revision or identities != after or latest.get('now') != actual:
+            raise RuntimeError('测速期间配置、实例或选择发生变化，停止本轮测速')
+
+    def score(name, fp):
+        stats = metrics(recent[fp], ARGS.jitter_weight, ARGS.failure_penalty,
+                        multipliers[name] * ARGS.multiplier_penalty)
+        return stats[0] if stats else float('inf')
+
+    def record(fp, delay):
+        nonlocal current, current_fp, actual
+        validate()
+        # Keep one round timestamp for the dashboard across separate commits.
+        save_samples(db, {fp: delay}, now)
+        delays_by_fp[fp] = delay
         recent[fp].append((now, delay))
-
-    current_delay = delays_by_fp.get(current_fp, 0)
-    def score_samples(name, samples):
-        return metrics(samples, ARGS.jitter_weight, ARGS.failure_penalty,
-                       multipliers[name] * ARGS.multiplier_penalty)
-
-    current_stats = score_samples(current, recent[current_fp]) if current_delay else None
-    candidates = []
-    for fp, name in representatives.items():
-        if name == current or delays_by_fp.get(fp) == 0:
-            continue
-        stats = score_samples(name, recent[fp])
-        if not current_delay and stats is None:
-            stats = score_samples(name, history[fp])
-        score = stats[0] if stats else float('inf')
-        if not current_delay or current_stats[0] - score > ARGS.tolerance:
-            candidates.append((score, name, fp))
-
-    best = current
-    reason = ('当前节点仍在切换容差内' if current_delay
-              else '无可用备用节点，保持当前选择')
-    for _, name, fp in sorted(candidates):
-        if stop.is_set():
+        name = representatives[fp]
+        if delay:
+            scores[name] = score(name, fp)
+        if current_fp is not None and current_fp not in delays_by_fp:
             return
-        if fp not in delays_by_fp:
-            delay = delays_by_fp[fp] = probe(name)
-            recent[fp].append((now, delay))
-        if not delays_by_fp[fp]:
-            continue
-        stats = score_samples(name, recent[fp])
-        if not current_delay or current_stats[0] - stats[0] > ARGS.tolerance:
-            best = name
-            reason = ('历史综合评分优选' if current_delay else '当前节点不可用，故障切换')
-            break
-    if stop.is_set():
-        return
-    latest, after = snapshot()
-    if config_revision() != revision or identities != after or latest.get('now') != current:
-        raise RuntimeError('测速期间节点配置或实例发生变化；丢弃本轮数据')
-    now = time.time()
-    save_samples(db, delays_by_fp, now)
-    log(f'成功 {sum(d > 0 for d in delays_by_fp.values())}/{len(delays_by_fp)} 个已测节点，当前: {current}')
-    if best and best != current:
+        if not scores:
+            return
+        best = min(scores, key=scores.get)
+        if best == current:
+            return
+        if delays_by_fp.get(current_fp):
+            if score(current, current_fp) - scores[best] <= ARGS.tolerance:
+                return
+            reason = '历史综合评分优选'
+        else:
+            reason = '当前节点不可用，故障切换'
         if ARGS.dry_run:
             log(f'[预览] {reason}: {current} -> {best}')
         else:
-            final_group, final_ids = snapshot()
-            if (config_revision() != revision or final_ids != identities
-                    or final_group.get('now') != current):
-                raise RuntimeError('切换前配置或选择已变化，取消切换')
+            validate()
             if stop.is_set():
                 return
             api(group_path, method='PUT', data={'name': best})
+            actual = best
             log(f'{reason}: {current} -> {best}')
-    else:
-        log(reason)
+        current, current_fp = best, fingerprints[best]
+
+    with ThreadPoolExecutor(max_workers=ARGS.workers) as pool:
+        pending = {pool.submit(probe, initial[fp]): fp
+                   for fp in sorted(initial, key=lambda fp: fp != current_fp)}
+        try:
+            for future in as_completed(pending):
+                if stop.is_set():
+                    return
+                record(pending[future], future.result())
+        finally:
+            for future in pending:
+                future.cancel()
+
+    # Recheck cached candidates against the latest selection.
+    cached = [(score(name, fp), name, fp) for fp, name in representatives.items()
+              if fp not in delays_by_fp]
+    for estimate, name, fp in sorted(cached):
+        if stop.is_set():
+            return
+        if delays_by_fp.get(current_fp) and score(current, current_fp) - estimate <= ARGS.tolerance:
+            break
+        delay = probe(name)
+        if stop.is_set():
+            return
+        record(fp, delay)
+    log(f'成功 {len(scores)}/{len(delays_by_fp)} 个已测节点，当前: {actual}')
 
 
 def controller_secret(config):
@@ -513,7 +525,7 @@ def selection_loop(db, stop, lock):
             if ARGS.once:
                 return 1
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, sqlite3.Error) as exc:
-            log(f'本轮失败: {exc}；不主动切换，等待下轮')
+            log(f'本轮中止: {exc}；已写入的结果保留')
             if ARGS.once:
                 return 1
         if ARGS.once:
